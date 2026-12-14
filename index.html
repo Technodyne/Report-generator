@@ -519,7 +519,6 @@
         }
         .sec-lbl::after { content:''; flex:1; height:1px; background:var(--border); }
         .description-heading { margin-top:5px; display:flex; justify-content:space-between; align-items:center; }
-        #btn-regen { padding:3px 8px; font-size:.85em; margin:0; color:#7c5abf; border-color:rgba(124,90,191,0.35); }
 
         @media (hover: none), (pointer: coarse) {
             .drop-zone, .photo-lbl { display:none !important; }
@@ -729,7 +728,6 @@
 
                 <div class="sec-lbl description-heading">
                     <span>Description</span>
-                    <button class="btn btn-ghost" onclick="regenerateComment()" id="btn-regen" title="Use AI to enhance your description">✨ AI Regenerate</button>
                 </div>
                 <div class="fg desc-wrap">
                     <textarea id="snag-comment" placeholder="Describe the defect and required corrective action... (tap the mic to dictate)"></textarea>
@@ -973,10 +971,7 @@
 
         const processPhoto = function(e) {
             const file = e.target.files && e.target.files[0];
-            if (!file) {
-                resetEditorUI();
-                return;
-            }
+            if (!file) return; // picker cancelled: keep the current photo
 
             const url = URL.createObjectURL(file);
             const img = new Image();
@@ -1013,6 +1008,7 @@
 
             img.onerror = () => {
                 URL.revokeObjectURL(url);
+                e.target.value = '';
                 alert("Could not load this image.");
             };
 
@@ -1165,32 +1161,6 @@
             if (markChanged) markDirty();
         }
 
-        function regenerateComment() {
-            const commentInput = $('snag-comment');
-            const button = $('btn-regen');
-            const text = commentInput.value.trim();
-
-            if (!text && !currentRawImage) {
-                alert("Please add a basic description or a photo first for the AI to enhance.");
-                return;
-            }
-
-            button.innerHTML = "⏳ Enhancing...";
-            button.disabled = true;
-
-            setTimeout(() => {
-                if (!text) {
-                    commentInput.value = "Observation: An anomaly has been detected in the uploaded image requiring immediate attention and rectification as per project specifications.";
-                } else {
-                    const formattedText = text.charAt(0).toUpperCase() + text.slice(1);
-                    commentInput.value = `Observation: ${formattedText}\n\nAction Required: The contractor is instructed to review the aforementioned defect and perform necessary rectifications to ensure compliance with approved drawings and FLS standards.`;
-                }
-                button.innerHTML = "✨ AI Regenerate";
-                button.disabled = false;
-                markDirty();
-            }, 500);
-        }
-
         function addSnag() {
             const commentInput = $('snag-comment');
             const comment = commentInput.value.trim();
@@ -1310,7 +1280,7 @@
                 try {
                     await navigator.share({ files: [file], title: fileName });
                     hasUnsavedChanges = false;
-                    localStorage.removeItem("snagProject");
+                    clearBackup();
                     return;
                 } catch (err) {
                     if (err.name === 'AbortError') return; // user cancelled
@@ -1327,7 +1297,7 @@
             anchor.remove();
             setTimeout(() => URL.revokeObjectURL(url), 2000);
             hasUnsavedChanges = false;
-            localStorage.removeItem("snagProject");
+            clearBackup();
         }
 
         function loadData(event) {
@@ -1398,6 +1368,13 @@
 
             window.scrollTo(0, 0);
 
+            // Export every observation, not just the ones matching the search box.
+            const savedFilter = $('filter-text').value;
+            if (savedFilter) {
+                $('filter-text').value = '';
+                renderSnags();
+            }
+
             const noPrintElements = Array.from(document.querySelectorAll('.no-print'));
             const previousDisplays = new Map(noPrintElements.map((el) => [el, el.style.display]));
             const container = $('report-container');
@@ -1427,12 +1404,35 @@
                 const pdfWidth = pdf.internal.pageSize.getWidth();
                 const pdfHeight = pdf.internal.pageSize.getHeight();
                 const marginX = 25;
-                const itemsPerPage = 4;
-                const chunks = [];
+                const footerSpace = 35;          // room for "Page x of y"
+                const laterPageTop = 55;         // below the repeated header on pages 2+
+                const renderWidth = pdfWidth - (marginX * 2);
+                const ptPerPx = renderWidth / 760; // container is rendered 760px wide
 
-                for (let i = 0; i < snagItems.length; i += itemsPerPage) {
-                    chunks.push(snagItems.slice(i, i + itemsPerPage));
-                }
+                // Fill each page by measured height instead of a fixed 4 per page.
+                const containerTop = container.getBoundingClientRect().top;
+                const firstPageUsedPx = originalSnagList.getBoundingClientRect().top - containerTop;
+                const firstPageMaxPx = (pdfHeight - marginX - footerSpace) / ptPerPx;
+                const laterPageMaxPx = (pdfHeight - laterPageTop - footerSpace) / ptPerPx;
+                const ITEM_GAP_PX = 10;
+
+                const chunks = [];
+                let current = [];
+                let usedPx = firstPageUsedPx;
+                let pageMaxPx = firstPageMaxPx;
+
+                snagItems.forEach((item) => {
+                    const h = item.offsetHeight + ITEM_GAP_PX;
+                    if (current.length && usedPx + h > pageMaxPx) {
+                        chunks.push(current);
+                        current = [];
+                        usedPx = 0;
+                        pageMaxPx = laterPageMaxPx;
+                    }
+                    current.push(item);
+                    usedPx += h;
+                });
+                if (current.length) chunks.push(current);
 
                 originalSnagList.id = 'snag-list-hidden';
                 originalSnagList.style.setProperty('display', 'none', 'important');
@@ -1472,12 +1472,18 @@
 
                     const imageData = renderedCanvas.toDataURL('image/jpeg', 0.92);
                     const imageProps = pdf.getImageProperties(imageData);
-                    const renderWidth = pdfWidth - (marginX * 2);
-                    const renderHeight = (imageProps.height * renderWidth) / imageProps.width;
-                    let yPos = marginX;
+                    let yPos = i > 0 ? laterPageTop : marginX;
+                    let drawWidth = renderWidth;
+                    let drawHeight = (imageProps.height * renderWidth) / imageProps.width;
+
+                    // Safety net: a single very long observation is shrunk to fit, never cut off.
+                    const maxHeight = pdfHeight - yPos - footerSpace;
+                    if (drawHeight > maxHeight) {
+                        drawWidth = drawWidth * (maxHeight / drawHeight);
+                        drawHeight = maxHeight;
+                    }
 
                     if (i > 0) {
-                        yPos = 55;
                         pdf.setFontSize(11);
                         pdf.setTextColor(44, 62, 80);
                         pdf.setFont('helvetica', 'bold');
@@ -1500,7 +1506,7 @@
                         }
                     }
 
-                    pdf.addImage(imageData, 'JPEG', marginX, yPos, renderWidth, renderHeight);
+                    pdf.addImage(imageData, 'JPEG', marginX, yPos, drawWidth, drawHeight);
                     pdf.setFontSize(10);
                     pdf.setTextColor(100);
                     pdf.setFont('helvetica', 'normal');
@@ -1531,6 +1537,11 @@
 
                 container.classList.remove('pdf-export-mode');
                 previousDisplays.forEach((display, el) => { el.style.display = display; });
+
+                if (savedFilter) {
+                    $('filter-text').value = savedFilter;
+                    renderSnags();
+                }
             }
         }
 
@@ -1699,32 +1710,87 @@
             setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         }
 
-        function autoSave() {
-            if (!hasUnsavedChanges && snagData.length === 0) return;
-            localStorage.setItem("snagProject", JSON.stringify(collectProjectData()));
+        // ---- Auto-backup (IndexedDB: holds far more photos than localStorage) ----
+        const BACKUP_DB = 'reportGenBackup';
+        const BACKUP_STORE = 'kv';
+        const BACKUP_KEY = 'snagProject';
+        let autoSaving = false;
+        let backupWarned = false;
+
+        function openBackupDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(BACKUP_DB, 1);
+                req.onupgradeneeded = () => req.result.createObjectStore(BACKUP_STORE);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function backupOp(mode, fn) {
+            const db = await openBackupDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(BACKUP_STORE, mode);
+                const req = fn(tx.objectStore(BACKUP_STORE));
+                tx.oncomplete = () => { db.close(); resolve(req ? req.result : undefined); };
+                tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+            });
+        }
+
+        const backupGet = () => backupOp('readonly', (s) => s.get(BACKUP_KEY));
+        const backupSet = (data) => backupOp('readwrite', (s) => s.put(data, BACKUP_KEY));
+        const backupClear = () => backupOp('readwrite', (s) => s.delete(BACKUP_KEY));
+
+        function clearBackup() {
+            backupClear().catch(() => {});
+            localStorage.removeItem("snagProject"); // old-style backup, if any
+        }
+
+        async function autoSave() {
+            if (!hasUnsavedChanges || autoSaving) return;
+            autoSaving = true;
             hasUnsavedChanges = false;
+            try {
+                await backupSet(collectProjectData());
+            } catch (err) {
+                hasUnsavedChanges = true;
+                if (!backupWarned) {
+                    backupWarned = true;
+                    alert("Auto-backup failed on this device (storage may be full). Use 💾 Save regularly so you don't lose work.");
+                }
+            } finally {
+                autoSaving = false;
+            }
         }
 
         setInterval(autoSave, 5000);
 
-        window.onload = function() {
+        window.onload = async function() {
             applyTheme(localStorage.getItem('snagTheme') || 'light');
             $('btn-mic').innerHTML = MIC_SVG;
             if (localStorage.getItem('configCollapsed') === '1') {
                 $('config-panel').classList.add('collapsed');
             }
-            const saved = localStorage.getItem("snagProject");
 
-            if (saved) {
+            let saved = null;
+            let fromLegacy = false;
+            try { saved = await backupGet(); } catch (e) {}
+            if (!saved) {
+                try {
+                    const legacy = localStorage.getItem("snagProject");
+                    if (legacy) { saved = JSON.parse(legacy); fromLegacy = true; }
+                } catch (e) {
+                    localStorage.removeItem("snagProject");
+                }
+            }
+
+            if (saved && Array.isArray(saved.snags)) {
                 if (confirm("Found an unsaved session. Restore it?")) {
-                    try {
-                        restoreProjectData(JSON.parse(saved));
-                    } catch (e) {
-                        localStorage.removeItem("snagProject");
-                        updateReportHeader(false);
+                    restoreProjectData(saved);
+                    if (fromLegacy) {
+                        try { await backupSet(saved); localStorage.removeItem("snagProject"); } catch (e) {}
                     }
                 } else {
-                    localStorage.removeItem("snagProject");
+                    clearBackup();
                     updateReportHeader(false);
                     renderSnags();
                 }
