@@ -655,7 +655,9 @@
             </div>
             <div class="header-actions no-print">
                 <button class="btn-hdr" onclick="saveData()">💾 Save</button>
-                <input type="file" id="load-file" style="display:none;" accept=".json" onchange="loadData(event)">
+                <input type="file" id="load-file" style="display:none;"
+                       accept=".json,application/json,text/json,text/plain,application/octet-stream"
+                       onchange="loadData(event)">
                 <button class="btn-hdr" onclick="$('load-file').click()">📂 Load</button>
                 <button class="btn-hdr" onclick="exportPDF()">📄 PDF</button>
                 <button class="btn-hdr" onclick="exportExcel()">📊 Excel</button>
@@ -1297,32 +1299,61 @@
             $('dash-total').innerText = snagData.length;
         }
 
-        function saveData() {
+        async function saveData() {
             const data = collectProjectData();
+            const fileName = (data.projName || 'project').replace(/[^a-z0-9_-]/gi, '_') + '_snags.json';
+            const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+
+            // Mobile: Share sheet → "Save to Files" / Drive / WhatsApp etc.
+            const file = new File([blob], fileName, { type: 'application/json' });
+            if (isTouchDevice && navigator.canShare && navigator.canShare({ files: [file] })) {
+                try {
+                    await navigator.share({ files: [file], title: fileName });
+                    hasUnsavedChanges = false;
+                    localStorage.removeItem("snagProject");
+                    return;
+                } catch (err) {
+                    if (err.name === 'AbortError') return; // user cancelled
+                    // otherwise fall through to normal download
+                }
+            }
+
+            const url = URL.createObjectURL(blob);
             const anchor = document.createElement('a');
-            anchor.href = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(data));
-            anchor.download = (data.projName || 'project') + '_snags.json';
+            anchor.href = url;
+            anchor.download = fileName;
             document.body.appendChild(anchor);
             anchor.click();
             anchor.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 2000);
             hasUnsavedChanges = false;
             localStorage.removeItem("snagProject");
         }
 
         function loadData(event) {
             const file = event.target.files[0];
+            event.target.value = '';           // allow re-picking the same file
             if (!file) return;
 
             const reader = new FileReader();
             reader.onload = (e) => {
+                let data;
                 try {
-                    restoreProjectData(JSON.parse(e.target.result));
-                    hasUnsavedChanges = false;
-                    event.target.value = '';
+                    data = JSON.parse(e.target.result);
                 } catch (err) {
-                    alert("Error loading file.");
+                    alert(`"${file.name}" is not a valid project file (it may be incomplete or corrupted).`);
+                    return;
                 }
+                if (!data || !Array.isArray(data.snags)) {
+                    alert(`"${file.name}" doesn't look like a Report Generator project.`);
+                    return;
+                }
+                editingSnagId = null;
+                $('btn-add-snag').innerText = '+ Add Observation';
+                restoreProjectData(data);
+                hasUnsavedChanges = false;
             };
+            reader.onerror = () => alert('Could not read the file from your device.');
             reader.readAsText(file);
         }
 
