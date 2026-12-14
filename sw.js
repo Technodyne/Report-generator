@@ -1,7 +1,7 @@
 // Report Generator - Service Worker
 // Bump this version every time you upload a new index.html,
 // so phones drop the old copy and fetch the new one.
-const CACHE_VERSION = 'report-gen-v2';
+const CACHE_VERSION = 'report-gen-v3';
 
 // Files that make up the app. Missing ones are skipped, not fatal.
 const APP_SHELL = [
